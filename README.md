@@ -8,10 +8,16 @@ Select **WorkAgent** during setup, or open **Start → WorkAgent → Install Wor
 
 A session can edit files, run commands and operate a signed-in desktop. The provider may receive screenshots, files, web content and command output. Standard mode asks before each WorkOS shell invocation. Full Access permits unattended commands for one session. Shell access reaches the shared Linux environment and WorkOS Home. Use trusted projects. Stop ends control and leaves local sign-in and history intact.
 
+## Desktop control
+
+The [WorkOS Control skill](skills/workos-control/SKILL.md) ships in every release. WorkAgent supplies it to Codex through developer instructions and Claude Code through its appended system prompt. No separate skill installation is needed. A copy of the skill alone cannot grant access.
+
+Try “Open Browser, find my local preview tab, enter Mint in the search field and report the result.” The agent can list apps and windows, take a screenshot, click or drag using its pixel coordinates, type and verify the result. It can also edit project files and monitor Linux jobs. Use **Full Access** for direct Terminal or Code input. Finish sign-in yourself in WorkOS Browser. Private tabs, protected prompts, WorkAgent and other iOS apps are off limits.
+
 ## Project layout
 
 - **WorkAgentKit** is the Swift package linked into the signed WorkOS application. It implements Codex's JSON protocol, Claude Code launch configuration, authenticated loopback MCP, sign-in handoff and the tool interface. The host implements `AgentChannel` and `AgentHost` for PTYs, desktop access and user approvals. A session's MCP token must stay local.
-- **Runtime/agent.json** supplies the installable provider profiles, instructions and tool descriptions. WorkOS verifies the size and SHA-256 of [WorkAgent-v1.zip](https://github.com/monokaijs/WorkAgent/releases/latest/download/WorkAgent-v1.zip), validates its schema, caches it for offline startup and checks for compatible updates. Changing the profile cannot add tool APIs or grant permissions.
+- **Runtime/agent.json** supplies the installable provider profiles and tool descriptions. The packager uses the skill body for the release instructions. WorkOS verifies the size and SHA-256 of [WorkAgent-v1.zip](https://github.com/monokaijs/WorkAgent/releases/latest/download/WorkAgent-v1.zip), validates its schema, caches it for offline startup and checks for compatible updates. Changing the profile cannot add tool APIs or grant permissions.
 - The native WorkOS window provides Codex chat and Claude Code's terminal. Neither the host OS source nor provider binaries or credentials are distributed here.
 
 ## Develop and release
@@ -20,4 +26,4 @@ Use Xcode 26 or newer and Python 3. Run `swift test --disable-automatic-resoluti
 
 Increment `VERSION` and push to main. GitHub Actions tests the package and publishes the verified archive to a stable `vMAJOR.MINOR.PATCH` release. Existing releases are never replaced. The asset suffix identifies the compatible profile format. Native changes also require updating the WorkOS Swift package pin and rebuilding WorkOS. Test provider upgrades with real guest processes before shipping.
 
-Codex uses experimental dynamic tools and an empty execution environment. Claude Code uses a pinned JavaScript version with the host's JITless runtime. Local actions go through the host tools. Full upstream feature parity and live account compatibility are unverified.
+Codex uses experimental dynamic tools and an empty execution environment. Claude Code uses a pinned JavaScript version with the host's JITless runtime. Local actions go through the host tools. Both integrations are in preview. The embedded Claude Code terminal and native Codex client have both completed live simulator tasks. Codex uses the CLI's built-in HTTPS streaming transport with OpenAI account authentication. WorkAgent sets TLS groups X25519 and P-256 for that process because the default handshake failed in the guest. Certificate verification remains enabled. Recheck these settings on CLI and guest upgrades.

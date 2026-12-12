@@ -16,10 +16,37 @@ final class WorkAgentKitTests: XCTestCase {
         let command = try profile.claudeCommand(url: "http://127.0.0.1:1234/mcp", token: "a'b", resuming: true)
         XCTAssertTrue(command.contains("--strict-mcp-config"))
         XCTAssertTrue(command.contains("--resume"))
+        XCTAssertTrue(command.contains("--dns-result-order=ipv4first --no-network-family-autoselection"))
+        XCTAssertTrue(command.contains("--append-system-prompt"))
         XCTAssertTrue(command.contains("WORKAGENT_BROWSER_URL='http://127.0.0.1:1234/browser'"))
         XCTAssertTrue(command.contains("a'\\''b"))
         XCTAssertFalse(command.contains("--dangerously-skip-permissions"))
     }
+
+    #if os(macOS)
+    func testPackagedControlSkill() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repo = root.deletingLastPathComponent()
+        for args in [["python3", "scripts/package.py"], ["unzip", "-q", "dist/WorkAgent-v1.zip", "-d", directory.path]] {
+            let process = Process()
+            process.currentDirectoryURL = repo
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = args
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        let profile = try AgentProfile.load(directory)
+        let path = "skills/workos-control/SKILL.md"
+        let source = try String(contentsOf: repo.appendingPathComponent(path), encoding: .utf8)
+        XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent(path), encoding: .utf8), source)
+        let body = try XCTUnwrap(source.components(separatedBy: "\n---\n").last)
+        XCTAssertEqual(profile.instructions, body.trimmingCharacters(in: .whitespacesAndNewlines))
+        for tool in profile.catalog { XCTAssertTrue(profile.instructions.contains(tool.name)) }
+    }
+    #endif
 
     func testIncompatibleProfile() throws {
         let data = try Data(contentsOf: root.appendingPathComponent("agent.json"))
@@ -29,6 +56,21 @@ final class WorkAgentKitTests: XCTestCase {
         payload["version"] = 1
         payload["tools"] = ["unknown": "foo"]
         XCTAssertThrowsError(try AgentProfile(data: JSONSerialization.data(withJSONObject: payload)))
+    }
+
+    @MainActor func testCodexUsesOriginalAccountOverHTTPS() throws {
+        let host = try Host(profile: AgentProfile.load(root))
+        var command = ""
+        _ = WorkAgentCodex(tools: host, resumeID: nil) {
+            command = $0
+            return Channel()
+        }
+        XCTAssertTrue(command.contains("requires_openai_auth=true"))
+        XCTAssertTrue(command.contains("supports_websockets=false"))
+        XCTAssertTrue(command.contains("Groups = X25519:P-256"))
+        XCTAssertTrue(command.contains("--disable shell_tool --disable shell_snapshot"))
+        XCTAssertFalse(command.contains("base_url"))
+        XCTAssertFalse(command.contains("API_KEY"))
     }
 
     @MainActor func testAuthenticatedBrowserHandoff() async throws {
@@ -59,4 +101,14 @@ final class WorkAgentKitTests: XCTestCase {
     let project = "home"
     init(profile: AgentProfile) { self.profile = profile }
     func call(_ name: String, data: Data) async -> AgentReply { AgentReply(text: "Denied", failed: true) }
+}
+
+@MainActor private final class Channel: AgentChannel {
+    var exited = false
+    var starting = false
+    var onChange: (() -> Void)?
+    var onOutput: ((Data) -> Void)?
+    func start() {}
+    func close() {}
+    func sendFrame(_ data: Data) async throws {}
 }

@@ -13,6 +13,8 @@ extension AgentProfile {
         export WORKAGENT_BROWSER_URL=\(quote(String(url.dropLast(4)) + "/browser"))
         export WORKAGENT_BROWSER_TOKEN=\(quote(token))
         export CLAUDE_CONFIG_DIR=/root/.workagent/claude
+        export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+        export NODE_OPTIONS="$NODE_OPTIONS --dns-result-order=ipv4first --no-network-family-autoselection"
         umask 077
         mkdir -p "$CLAUDE_CONFIG_DIR"
         if ! (command -v node && command -v bash && command -v git && command -v rg) >/dev/null; then

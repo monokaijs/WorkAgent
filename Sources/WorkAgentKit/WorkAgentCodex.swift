@@ -28,7 +28,9 @@ public final class WorkAgentCodex {
     public init(tools: AgentHost, resumeID: String?, fixture: String? = nil, channel: (String) -> AgentChannel) {
         self.tools = tools
         self.resumeID = resumeID
-        var flags = ""
+        // The guest cannot run the pinned WebSocket client's rustls provider.
+        // Use Codex's HTTPS transport, retaining its own login and endpoint selection.
+        var flags = "-c 'model_provider=\"openai_http\"' -c 'model_providers.openai_http={name=\"OpenAI\",requires_openai_auth=true,wire_api=\"responses\",supports_websockets=false}'"
         #if DEBUG
         if let fixture, let url = URL(string: fixture), url.host == "127.0.0.1", let port = url.port {
             flags = "-c 'model_provider=\"fixture\"' -c 'model_providers.fixture={name=\"Fixture\",base_url=\"http://127.0.0.1:\(port)/v1\",wire_api=\"responses\",supports_websockets=false}'"
@@ -42,6 +44,11 @@ public final class WorkAgentCodex {
         mkdir -p "$CODEX_HOME"
         cd "$CODEX_HOME"
         binary=$(codex --workagent-install)
+        # Limit key exchange to groups supported in the guest. Keep the default CA checks.
+        export OPENSSL_CONF="$CODEX_HOME/workagent-openssl.cnf"
+        conf=$(mktemp "$CODEX_HOME/.openssl.XXXXXX")
+        printf '%s\\n' 'openssl_conf = init' '[init]' 'ssl_conf = ssl' '[ssl]' 'system_default = defaults' '[defaults]' 'Groups = X25519:P-256' >"$conf"
+        mv -fT "$conf" "$OPENSSL_CONF"
         stty raw -echo
         printf 'WORKAGENT_READY\\n'
         exec "$binary" --no-daemon \(flags) --disable shell_tool --disable shell_snapshot app-server --stdio 2>/dev/null

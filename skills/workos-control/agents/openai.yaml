@@ -1,0 +1,4 @@
+interface:
+  display_name: "WorkOS Control"
+  short_description: "Operate apps, files and the WorkOS desktop"
+  default_prompt: "Use $workos-control to open the project in Code and verify the preview in WorkOS Browser."
