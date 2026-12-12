@@ -114,6 +114,55 @@ final class WorkAgentKitTests: XCTestCase {
         XCTAssertEqual(events, [.user("Hello"), .delta("Welcome"), .completed, .user("Continue"), .delta("You   still there?"), .completed])
     }
 
+    @MainActor func testPagedHistoryAndLiveBlocks() throws {
+        let tab = Channel()
+        let codex = WorkAgentCodex(tools: try Host(profile: AgentProfile.load(root)), resumeID: "old") { _ in tab }
+        var events: [WorkAgentCodex.Message] = []
+        codex.message = { events.append($0) }
+        func feed(_ text: String) { tab.onOutput?(Data((text + "\n").utf8)) }
+        feed("WORKAGENT_READY")
+        feed(#"{"id":1,"result":{}}"#)
+        feed(#"{"id":2,"result":{"account":{}}}"#)
+        feed(#"{"id":3,"result":{"thread":{"id":"old"},"initialTurnsPage":{"nextCursor":"c","data":[{"items":[{"type":"plan","text":"Build"}]},{"items":[{"type":"userMessage","content":[{"type":"image","url":"https://invalid"}]}]}]}}}"#)
+        XCTAssertTrue(codex.hasEarlier)
+        XCTAssertEqual(events, [.block("Image attachment", "Preview unavailable"), .block("Plan", "Build")])
+        var page: [WorkAgentCodex.Message] = []
+        codex.earlier = { page = $0; XCTAssertFalse($1) }
+        codex.loadEarlier()
+        codex.loadEarlier()
+        feed(#"{"id":4,"result":{"data":[{"items":[{"type":"reasoning","summary":["Summary"],"content":["private"]}]},{"items":[{"type":"contextCompaction"}]}]}}"#)
+        XCTAssertEqual(page, [.block("Context compacted", ""), .block("Summary", "Summary")])
+        XCTAssertFalse(codex.hasEarlier)
+        feed(#"{"method":"item/completed","params":{"item":{"type":"dynamicToolCall","tool":"workos_files","contentItems":[{"type":"inputText","text":"Done"}]}}}"#)
+        XCTAssertEqual(events.last, .block("Files", "Done"))
+        for type in ["commandExecution", "fileChange", "mcpToolCall", "functionCallOutput", "webSearch", "imageView",
+                     "imageGeneration", "enteredReviewMode", "exitedReviewMode", "sleep", "hookPrompt", "collabAgentToolCall", "subAgentActivity"] {
+            XCTAssertFalse(WorkAgentCodex.display(["type": type]).isEmpty, type)
+        }
+        XCTAssertEqual(WorkAgentCodex.display(["type":"future"]), [.block("Unsupported item", "future")])
+    }
+
+    @MainActor func testClaudeSessionHandoff() async throws {
+        let host = try Host(profile: AgentProfile.load(root))
+        let server = try AgentMCPServer()
+        defer { server.stop() }
+        let url = try await server.start(host)
+        let session = UUID()
+        let command = try host.profile.claudeCommand(url: url, token: server.token, resuming: true, sessionID: session)
+        XCTAssertTrue(command.contains("--resume " + session.uuidString.lowercased()))
+        XCTAssertTrue(command.contains("UserPromptSubmit"))
+        var received: UUID?
+        server.onChat = { received = $0; XCTAssertEqual($1, "Hello") }
+        var request = URLRequest(url: try XCTUnwrap(URL(string: url)?.deletingLastPathComponent().appendingPathComponent("chat")))
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode(["id": session.uuidString, "title": "Hello"])
+        _ = try await URLSession.shared.data(for: request)
+        XCTAssertNil(received)
+        request.setValue("Bearer " + server.token, forHTTPHeaderField: "Authorization")
+        _ = try await URLSession.shared.data(for: request)
+        XCTAssertEqual(received, session)
+    }
+
     @MainActor func testAuthenticatedBrowserHandoff() async throws {
         let host = try Host(profile: AgentProfile.load(root))
         let server = try AgentMCPServer()

@@ -14,6 +14,8 @@ public final class AgentMCPServer {
     public let token = UUID().uuidString + UUID().uuidString
     /// Expose the link to a native confirmation button. Never launch a system browser.
     public var onSignIn: ((URL) -> Void)?
+    /// Index submitted Claude conversations by their native session ID.
+    public var onChat: ((UUID, String) -> Void)?
     /// Claude can display its prompt before it asks for the WorkOS catalog.
     public var onToolsListed: (() -> Void)?
     public private(set) var toolsListed = false
@@ -126,11 +128,21 @@ public final class AgentMCPServer {
                 guard headers["host"] == "127.0.0.1:\(port.rawValue)", headers["origin"] == nil,
                       headers["authorization"] == "Bearer \(token)" else { send(c, 403); return }
                 let browser = lines.first == "POST /browser HTTP/1.1"
-                guard browser || lines.first == "POST /mcp HTTP/1.1" else { send(c, 405); return }
+                let chat = lines.first == "POST /chat HTTP/1.1"
+                guard browser || chat || lines.first == "POST /mcp HTTP/1.1" else { send(c, 405); return }
                 guard headers["transfer-encoding"] == nil, let size = Int(headers["content-length"] ?? ""),
                       (1...2_097_152).contains(size), data.count <= end + size else { send(c, 400); return }
                 guard data.count == end + size else {
                     if done { close(c) } else { receive(c, data) }
+                    return
+                }
+                if chat {
+                    guard size <= 2048,
+                          let object = try? JSONSerialization.jsonObject(with: data.suffix(size)) as? [String: String],
+                          let value = object["id"], let id = UUID(uuidString: value),
+                          let title = object["title"], title.utf8.count <= 512 else { send(c, 400); return }
+                    onChat?(id, title)
+                    send(c, 200, Data("{}".utf8))
                     return
                 }
                 if browser {

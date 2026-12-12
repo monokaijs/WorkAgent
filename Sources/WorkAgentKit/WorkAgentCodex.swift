@@ -16,7 +16,13 @@ public final class WorkAgentCodex {
     private var next = 0
     private var callbacks = [Int: (AgentArguments) -> Void]()
     private var thread: String?
-    private var streamed = ""
+    private var streamed = false
+    private var cursor: String?
+    private var loadingHistory = false
+    private var historyRequest: Int?
+    private let pageOptions: AgentArguments = ["limit": 8, "sortDirection": "desc", "itemsView": "full"]
+    public var earlier: (([Message], Bool) -> Void)?
+    public var hasEarlier: Bool { cursor != nil }
     private var writes = [Data]()
     private var writer: Task<Void, Never>?
     public enum Setup: Equatable {
@@ -25,7 +31,7 @@ public final class WorkAgentCodex {
     public var setup: ((Setup) -> Void)?
     /// Typed events for transcript renderers. The text stream remains available to CLI clients.
     public enum Message: Equatable {
-        case user(String), delta(String), completed, failure(String)
+        case user(String), delta(String), completed, failure(String), block(String, String), image(String)
     }
     public var message: (Message) -> Void = { _ in }
     public var output: (String) -> Void = { _ in }
@@ -203,24 +209,25 @@ public final class WorkAgentCodex {
             "sandbox": "read-only", "approvalPolicy": "never",
             "developerInstructions": tools.profile.instructions + " Active project is \(tools.project)."
         ]
-        if let resumeID { params["threadId"] = resumeID }
+        if let resumeID {
+            params["threadId"] = resumeID
+            params["excludeTurns"] = true
+            params["initialTurnsPage"] = pageOptions
+        }
         else { params["environments"] = []; params["dynamicTools"] = specs }
         request(resumeID == nil ? "thread/start" : "thread/resume", params) { [weak self] result in
             guard let self, let info = result["thread"] as? AgentArguments, let id = info["id"] as? String else { return }
             thread = id
             onThread(id)
-            if let turns = info["turns"] as? [AgentArguments] {
-                for item in turns.suffix(20).flatMap({ $0["items"] as? [AgentArguments] ?? [] }) {
-                    if item["type"] as? String == "agentMessage", let text = item["text"] as? String {
-                        message(.delta(text))
-                        message(.completed)
-                        output("\n\(text)\n")
-                    }
-                    if item["type"] as? String == "userMessage", let parts = item["content"] as? [AgentArguments] {
-                        let text = parts.compactMap { $0["text"] as? String }.joined()
-                        message(.user(text))
-                        output("\nYou   " + text + "\n")
-                    }
+            let page = result["initialTurnsPage"] as? AgentArguments
+            cursor = page?["nextCursor"] as? String
+            let turns = (page?["data"] ?? info["turns"]) as? [AgentArguments] ?? []
+            for event in Self.history(page == nil ? turns : Array(turns.reversed())) {
+                message(event)
+                switch event {
+                case .user(let text): output("\nYou   " + text + "\n")
+                case .delta(let text): output("\n" + text + "\n")
+                default: break
                 }
             }
             if setup == nil { output("\nCodex is ready.\n") }
@@ -228,11 +235,38 @@ public final class WorkAgentCodex {
         }
     }
 
+    private static func history(_ turns: [AgentArguments]) -> [Message] {
+        var events: [Message] = []
+        for turn in turns {
+            for item in turn["items"] as? [AgentArguments] ?? [] { events += display(item) }
+            if let error = turn["error"] as? AgentArguments { events.append(.failure(error["message"] as? String ?? "Turn failed.")) }
+        }
+        return events
+    }
+
+    public func loadEarlier() {
+        guard !stopped, !loadingHistory, let thread, let cursor else { return }
+        loadingHistory = true
+        var params = pageOptions
+        params["cursor"] = cursor
+        params["threadId"] = thread
+        historyRequest = next + 1
+        request("thread/turns/list", params) { [weak self] page in
+            guard let self else { return }
+            historyRequest = nil
+            loadingHistory = false
+            self.cursor = page["nextCursor"] as? String
+            if self.cursor == cursor { self.cursor = nil }
+            let turns = page["data"] as? [AgentArguments] ?? []
+            earlier?(Self.history(Array(turns.reversed())), hasEarlier)
+        }
+    }
+
     public func prompt(_ text: String) {
         guard let thread, !stopped, !inTurn else { return }
         inTurn = true
         ready(false)
-        streamed = ""
+        streamed = false
         message(.user(text))
         output("\nYou   \(text)\n\n")
         request("turn/start", ["threadId": thread, "environments": [], "input": [["type": "text", "text": text]]]) { _ in }
@@ -242,6 +276,12 @@ public final class WorkAgentCodex {
         guard let method = message["method"] as? String else {
             guard let id = message["id"] as? Int, let complete = callbacks.removeValue(forKey: id) else { return }
             if let error = message["error"] as? AgentArguments {
+                if id == historyRequest {
+                    historyRequest = nil
+                    loadingHistory = false
+                    earlier?([.failure("Couldn’t load earlier messages. Try again.")], true)
+                    return
+                }
                 let reason = error["message"] as? String ?? "Codex request failed."
                 if resumeID != nil, thread == nil, reason.contains("failed to acquire thread writer lock"), resumeRetries < 2 {
                     resumeRetries += 1
@@ -275,15 +315,18 @@ public final class WorkAgentCodex {
             signIn(nil)
             if params["success"] as? Bool == true { openThread() } else { ended("Sign-in failed. Start again to retry.") }
         case "item/agentMessage/delta":
-            if let delta = params["delta"] as? String { streamed += delta; self.message(.delta(delta)); output(delta) }
+            if let delta = params["delta"] as? String { streamed = true; self.message(.delta(delta)); output(delta) }
         case "item/completed":
             if let item = params["item"] as? AgentArguments, item["type"] as? String == "agentMessage" {
-                if streamed.isEmpty, let text = item["text"] as? String { self.message(.delta(text)); output(text) }
+                if !streamed, let text = item["text"] as? String { self.message(.delta(text)); output(text) }
                 self.message(.completed)
-                streamed = ""
+                streamed = false
                 output("\n")
+            } else if let item = params["item"] as? AgentArguments, item["type"] as? String != "userMessage" {
+                Self.display(item).forEach(self.message)
             }
         case "turn/completed":
+            if streamed { self.message(.completed); streamed = false }
             inTurn = false
             if let turn = params["turn"] as? AgentArguments, let error = turn["error"] as? AgentArguments {
                 let reason = error["message"] as? String ?? "Turn failed."

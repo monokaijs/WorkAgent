@@ -8,6 +8,12 @@ Select **WorkAgent** during setup, or open **Start → WorkAgent → Install Wor
 
 A session can edit files, run commands and operate a signed-in desktop. The provider may receive screenshots, files, web content and command output. Standard mode asks before each WorkOS shell invocation. Full Access permits unattended commands for one session. Shell access reaches the shared Linux environment and WorkOS Home. Use trusted projects. Stop ends control and leaves local sign-in and history intact.
 
+## Chats
+
+Open the sidebar to see recent chats on this device. Choose All, Codex or Claude. Opening a chat requests a new desktop grant in its original folder. The local index uses short prompt titles and provider session IDs. Provider history stays with the original CLI. Earlier Claude sessions can be opened with Resume and join the index on the next prompt.
+
+Codex uses the app server’s paged turn history. Claude Code uses its own terminal and sends the session ID and a short prompt title to WorkAgent through a local UserPromptSubmit hook.
+
 ## Desktop control
 
 The [WorkOS Control skill](skills/workos-control/SKILL.md) ships in every release. WorkAgent supplies it to Codex through developer instructions and Claude Code through its appended system prompt. No separate skill installation is needed. A copy of the skill alone cannot grant access.
