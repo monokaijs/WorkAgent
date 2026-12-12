@@ -14,6 +14,8 @@ extension AgentProfile {
         export WORKAGENT_BROWSER_TOKEN=\(quote(token))
         export CLAUDE_CONFIG_DIR=/root/.workagent/claude
         export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+        # Keep all ten WorkOS tools available without deferred tool search.
+        export ENABLE_TOOL_SEARCH=false
         export NODE_OPTIONS="$NODE_OPTIONS --dns-result-order=ipv4first --no-network-family-autoselection"
         umask 077
         mkdir -p "$CLAUDE_CONFIG_DIR"

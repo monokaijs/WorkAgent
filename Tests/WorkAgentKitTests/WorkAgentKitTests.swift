@@ -18,6 +18,7 @@ final class WorkAgentKitTests: XCTestCase {
         XCTAssertTrue(command.contains("--resume"))
         XCTAssertTrue(command.contains("--dns-result-order=ipv4first --no-network-family-autoselection"))
         XCTAssertTrue(command.contains("--append-system-prompt"))
+        XCTAssertTrue(command.contains("export ENABLE_TOOL_SEARCH=false"))
         XCTAssertTrue(command.contains("WORKAGENT_BROWSER_URL='http://127.0.0.1:1234/browser'"))
         XCTAssertTrue(command.contains("a'\\''b"))
         XCTAssertFalse(command.contains("--dangerously-skip-permissions"))
