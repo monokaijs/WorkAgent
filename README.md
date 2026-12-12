@@ -1,0 +1,23 @@
+# WorkAgent
+
+WorkAgent connects the original Codex App Server and Claude Code to WorkOS. Both agents run inside the device's Linux environment. Model requests go to the selected provider. No companion computer is required.
+
+## Install on WorkOS
+
+Select **WorkAgent** during setup, or open **Start → WorkAgent → Install WorkAgent** later. Choose a local folder, select a provider, then start a session. Linux and the selected provider CLI install on first use. Open **Sign in** to continue in WorkOS Browser. Provider availability and subscription support depend on the CLI and account. This integration is in preview.
+
+A session can edit files, run commands and operate a signed-in desktop. The provider may receive screenshots, files, web content and command output. Standard mode asks before each WorkOS shell invocation. Full Access permits unattended commands for one session. Shell access reaches the shared Linux environment and WorkOS Home. Use trusted projects. Stop ends control and leaves local sign-in and history intact.
+
+## Project layout
+
+- **WorkAgentKit** is the Swift package linked into the signed WorkOS application. It implements Codex's JSON protocol, Claude Code launch configuration, authenticated loopback MCP, sign-in handoff and the tool interface. The host implements `AgentChannel` and `AgentHost` for PTYs, desktop access and user approvals. A session's MCP token must stay local.
+- **Runtime/agent.json** supplies the installable provider profiles, instructions and tool descriptions. WorkOS verifies the size and SHA-256 of [WorkAgent-v1.zip](https://github.com/monokaijs/WorkAgent/releases/latest/download/WorkAgent-v1.zip), validates its schema, caches it for offline startup and checks for compatible updates. Changing the profile cannot add tool APIs or grant permissions.
+- The native WorkOS window provides Codex chat and Claude Code's terminal. Neither the host OS source nor provider binaries or credentials are distributed here.
+
+## Develop and release
+
+Use Xcode 26 or newer and Python 3. Run `swift test --disable-automatic-resolution` and `python3 scripts/package.py`. Tests exercise profile validation, command construction and the browser handoff without provider credentials.
+
+Increment `VERSION` and push to main. GitHub Actions tests the package and publishes the verified archive to a stable `vMAJOR.MINOR.PATCH` release. Existing releases are never replaced. The asset suffix identifies the compatible profile format. Native changes also require updating the WorkOS Swift package pin and rebuilding WorkOS. Test provider upgrades with real guest processes before shipping.
+
+Codex uses experimental dynamic tools and an empty execution environment. Claude Code uses a pinned JavaScript version with the host's JITless runtime. Local actions go through the host tools. Full upstream feature parity and live account compatibility are unverified.

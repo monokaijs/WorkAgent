@@ -1,0 +1,253 @@
+import Foundation
+
+/// The app server owns account and conversation state. Commands are never
+/// interpolated into the login shell, and the developer's CLI config is separate.
+@MainActor
+public final class WorkAgentCodex {
+    private let tools: AgentHost
+    private let tab: AgentChannel
+    private let resumeID: String?
+    private var buffer = Data()
+    private var started = false
+    private var stopped = false
+    private var inTurn = false
+    private var resumeRetries = 0
+    private static var shutdown: Task<Void, Never>?
+    private var next = 0
+    private var callbacks = [Int: (AgentArguments) -> Void]()
+    private var thread: String?
+    private var streamed = ""
+    private var writes = [Data]()
+    private var writer: Task<Void, Never>?
+    public var output: (String) -> Void = { _ in }
+    public var ready: (Bool) -> Void = { _ in }
+    public var signIn: (URL?) -> Void = { _ in }
+    public var onThread: (String) -> Void = { _ in }
+    public var ended: (String) -> Void = { _ in }
+
+    public init(tools: AgentHost, resumeID: String?, fixture: String? = nil, channel: (String) -> AgentChannel) {
+        self.tools = tools
+        self.resumeID = resumeID
+        var flags = ""
+        #if DEBUG
+        if let fixture, let url = URL(string: fixture), url.host == "127.0.0.1", let port = url.port {
+            flags = "-c 'model_provider=\"fixture\"' -c 'model_providers.fixture={name=\"Fixture\",base_url=\"http://127.0.0.1:\(port)/v1\",wire_api=\"responses\",supports_websockets=false}'"
+        }
+        #endif
+        let command = """
+        set -e
+        export PATH=/usr/local/lib/workos/bin:$PATH
+        umask 077
+        export CODEX_HOME=/root/.workagent/codex
+        mkdir -p "$CODEX_HOME"
+        cd "$CODEX_HOME"
+        binary=$(codex --workagent-install)
+        stty raw -echo
+        printf 'WORKAGENT_READY\\n'
+        exec "$binary" --no-daemon \(flags) --disable shell_tool --disable shell_snapshot app-server --stdio 2>/dev/null
+        """
+        tab = channel(command)
+        tab.onOutput = { [weak self] in self?.receive($0) }
+        tab.onChange = { [weak self] in
+            guard let self, !stopped, tab.exited else { return }
+            ended("Codex exited. Check Linux and the provider installation.")
+        }
+    }
+
+    public func start() {
+        Task { [weak self, previous = Self.shutdown] in
+            await previous?.value
+            guard let self, !stopped else { return }
+            tab.start()
+        }
+    }
+
+    public func stop() {
+        guard !stopped else { return }
+        stopped = true
+        writer?.cancel()
+        callbacks.removeAll()
+        writes.removeAll()
+        tab.onChange = nil
+        tab.onOutput = nil
+        guard let thread, !inTurn, !tab.exited else { tab.close(); return }
+        // Let the idle App Server flush history and release the thread lock
+        // before another session resumes it. Never accept more tool requests.
+        Self.shutdown = Task { [tab] in
+            defer { tab.close() }
+            var closed = false
+            var bytes = Data()
+            tab.onOutput = { chunk in
+                bytes.append(chunk)
+                while let end = bytes.firstIndex(of: 10) {
+                    let event = try? JSONSerialization.jsonObject(with: Data(bytes[..<end])) as? AgentArguments
+                    bytes.removeSubrange(...end)
+                    if event?["method"] as? String == "thread/closed" { closed = true }
+                }
+            }
+            do {
+                var data = try JSONSerialization.data(withJSONObject: [
+                    "id": "stop", "method": "thread/unsubscribe", "params": ["threadId": thread]
+                ] as AgentArguments)
+                data.append(10)
+                try await tab.sendFrame(data)
+                for _ in 0..<60 {
+                    if closed || tab.exited { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            } catch { return }
+        }
+    }
+
+    private func send(_ object: AgentArguments) {
+        guard !stopped, var data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        data.append(10)
+        writes.append(data)
+        guard writer == nil else { return }
+        writer = Task { [weak self] in
+            guard let self else { return }
+            defer { writer = nil }
+            do {
+                while !writes.isEmpty {
+                    if tab.starting { try await Task.sleep(for: .milliseconds(10)); continue }
+                    try await tab.sendFrame(writes.removeFirst())
+                }
+            } catch { if !stopped { ended("Codex connection interrupted.") } }
+        }
+    }
+
+    private func request(_ method: String, _ params: AgentArguments, complete: @escaping (AgentArguments) -> Void) {
+        next += 1
+        callbacks[next] = complete
+        send(["id": next, "method": method, "params": params])
+    }
+
+    private func receive(_ data: Data) {
+        buffer.append(data)
+        guard buffer.count < 16 * 1024 * 1024 else { ended("Codex message too large."); return }
+        while let end = buffer.firstIndex(of: 10), !stopped {
+            let line = Data(buffer[..<end])
+            buffer.removeSubrange(...end)
+            if !started {
+                if String(decoding: line, as: UTF8.self) == "WORKAGENT_READY" {
+                    started = true
+                    request("initialize", ["clientInfo": ["name": "workagent", "version": "1"],
+                                           "capabilities": ["experimentalApi": true]]) { [weak self] _ in
+                        self?.send(["method": "initialized", "params": [:]])
+                        self?.account()
+                    }
+                } else {
+                    let text = String(decoding: line, as: UTF8.self)
+                    if let last = text.split(separator: "\r").last { output(String(last) + "\n") }
+                }
+            } else if let message = try? JSONSerialization.jsonObject(with: line) as? AgentArguments {
+                handle(message)
+            }
+        }
+    }
+
+    private func account() {
+        request("account/read", ["refreshToken": false]) { [weak self] result in
+            guard let self else { return }
+            if result["account"] is AgentArguments || result["requiresOpenaiAuth"] as? Bool == false {
+                openThread()
+            } else {
+                request("account/login/start", ["type": "chatgptDeviceCode"]) { [weak self] login in
+                    guard let url = login["verificationUrl"] as? String, let code = login["userCode"] as? String else {
+                        self?.ended("Device sign-in unavailable."); return
+                    }
+                    if let target = URL(string: url), target.scheme == "https" { self?.signIn(target) }
+                    self?.output("\nSign in with ChatGPT in a browser\n\(url)\nDevice code  \(code)\n")
+                }
+            }
+        }
+    }
+
+    private func openThread() {
+        let specs = tools.profile.catalog.map { ["name": $0.name, "description": $0.description, "inputSchema": $0.schema] as AgentArguments }
+        var params: AgentArguments = [
+            "sandbox": "read-only", "approvalPolicy": "never",
+            "developerInstructions": tools.profile.instructions + " Active project is \(tools.project)."
+        ]
+        if let resumeID { params["threadId"] = resumeID }
+        else { params["environments"] = []; params["dynamicTools"] = specs }
+        request(resumeID == nil ? "thread/start" : "thread/resume", params) { [weak self] result in
+            guard let self, let info = result["thread"] as? AgentArguments, let id = info["id"] as? String else { return }
+            thread = id
+            onThread(id)
+            if let turns = info["turns"] as? [AgentArguments] {
+                for item in turns.suffix(20).flatMap({ $0["items"] as? [AgentArguments] ?? [] }) {
+                    if item["type"] as? String == "agentMessage", let text = item["text"] as? String { output("\n\(text)\n") }
+                    if item["type"] as? String == "userMessage", let parts = item["content"] as? [AgentArguments] {
+                        output("\nYou   " + parts.compactMap { $0["text"] as? String }.joined() + "\n")
+                    }
+                }
+            }
+            output("\nCodex is ready.\n")
+            ready(true)
+        }
+    }
+
+    public func prompt(_ text: String) {
+        guard let thread, !stopped, !inTurn else { return }
+        inTurn = true
+        ready(false)
+        streamed = ""
+        output("\nYou   \(text)\n\n")
+        request("turn/start", ["threadId": thread, "environments": [], "input": [["type": "text", "text": text]]]) { _ in }
+    }
+
+    private func handle(_ message: AgentArguments) {
+        guard let method = message["method"] as? String else {
+            guard let id = message["id"] as? Int, let complete = callbacks.removeValue(forKey: id) else { return }
+            if let error = message["error"] as? AgentArguments {
+                let reason = error["message"] as? String ?? "Codex request failed."
+                if resumeID != nil, thread == nil, reason.contains("failed to acquire thread writer lock"), resumeRetries < 2 {
+                    resumeRetries += 1
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(1))
+                        guard let self, !stopped else { return }
+                        openThread()
+                    }
+                } else { ended(reason) }
+            } else { complete(message["result"] as? AgentArguments ?? [:]) }
+            return
+        }
+        let params = message["params"] as? AgentArguments ?? [:]
+        if let id = message["id"] {
+            guard method == "item/tool/call", let thread, params["threadId"] as? String == thread,
+                  let tool = params["tool"] as? String, let args = params["arguments"] as? AgentArguments,
+                  let data = try? JSONSerialization.data(withJSONObject: args) else {
+                send(["id": id, "error": ["code": -32601, "message": "Use the WorkOS tools."]]); return
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                let reply = await tools.call(tool, data: data)
+                var content = [["type": "inputText", "text": reply.text]]
+                if let image = reply.image { content.append(["type": "inputImage", "imageUrl": "data:image/jpeg;base64," + image]) }
+                send(["id": id, "result": ["success": !reply.failed, "contentItems": content]])
+            }
+            return
+        }
+        switch method {
+        case "account/login/completed":
+            signIn(nil)
+            if params["success"] as? Bool == true { openThread() } else { ended("Sign-in failed. Start again to retry.") }
+        case "item/agentMessage/delta":
+            if let delta = params["delta"] as? String { streamed += delta; output(delta) }
+        case "item/completed":
+            if let item = params["item"] as? AgentArguments, item["type"] as? String == "agentMessage" {
+                if streamed.isEmpty, let text = item["text"] as? String { output(text) }
+                streamed = ""
+                output("\n")
+            }
+        case "turn/completed":
+            inTurn = false
+            if let turn = params["turn"] as? AgentArguments, let error = turn["error"] as? AgentArguments {
+                output("\n" + (error["message"] as? String ?? "Turn failed.") + "\n")
+            }
+            ready(true)
+        default: break
+        }
+    }
+}
