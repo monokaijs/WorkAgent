@@ -74,6 +74,29 @@ final class WorkAgentKitTests: XCTestCase {
         XCTAssertFalse(command.contains("API_KEY"))
     }
 
+    @MainActor func testSetupEventsKeepDownloadAndDeviceCodeOutOfChat() throws {
+        let tab = Channel()
+        let host = try Host(profile: AgentProfile.load(root))
+        let codex = WorkAgentCodex(tools: host, resumeID: nil) { _ in tab }
+        defer { codex.stop() }
+        var stages: [WorkAgentCodex.Setup] = []
+        var text = ""
+        codex.setup = { stages.append($0) }
+        codex.output = { text += $0 }
+        func feed(_ message: String) { tab.onOutput?(Data(message.utf8)) }
+        feed("Connecting to registry\nsaving to /tmp/codex.tgz\rco")
+        feed("dex.tgz   12% |==    \rcodex.tgz  100% |======\r\n/tmp/codex.tgz: OK\nWORKAGENT_READY\n")
+        feed("{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{\"account\":null}}\n")
+        feed("{\"id\":3,\"result\":{\"verificationUrl\":\"https://example.invalid/device\",\"userCode\":\"demo\"}}\n")
+        XCTAssertEqual(stages, [.downloading(12), .downloading(100), .installing, .connecting, .requestingCode, .deviceCode("demo")])
+        XCTAssertTrue(text.isEmpty)
+        feed("{\"method\":\"account/login/completed\",\"params\":{\"success\":true}}\n")
+        feed("{\"id\":4,\"result\":{\"thread\":{\"id\":\"test\"}}}\n")
+        feed("{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Ready\"}}\n")
+        XCTAssertEqual(stages.last, .openingThread)
+        XCTAssertEqual(text, "Ready")
+    }
+
     @MainActor func testAuthenticatedBrowserHandoff() async throws {
         let host = try Host(profile: AgentProfile.load(root))
         let server = try AgentMCPServer()

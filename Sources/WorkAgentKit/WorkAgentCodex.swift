@@ -19,6 +19,10 @@ public final class WorkAgentCodex {
     private var streamed = ""
     private var writes = [Data]()
     private var writer: Task<Void, Never>?
+    public enum Setup: Equatable {
+        case downloading(Int), installing, connecting, requestingCode, deviceCode(String), openingThread
+    }
+    public var setup: ((Setup) -> Void)?
     public var output: (String) -> Void = { _ in }
     public var ready: (Bool) -> Void = { _ in }
     public var signIn: (URL?) -> Void = { _ in }
@@ -132,12 +136,15 @@ public final class WorkAgentCodex {
     private func receive(_ data: Data) {
         buffer.append(data)
         guard buffer.count < 16 * 1024 * 1024 else { ended("Codex message too large."); return }
-        while let end = buffer.firstIndex(of: 10), !stopped {
+        // BusyBox redraws its progress line using carriage returns. Once the
+        // server is running, consume only newline-delimited protocol frames.
+        while !stopped, let end = started ? buffer.firstIndex(of: 10) : buffer.firstIndex(where: { $0 == 10 || $0 == 13 }) {
             let line = Data(buffer[..<end])
             buffer.removeSubrange(...end)
             if !started {
                 if String(decoding: line, as: UTF8.self) == "WORKAGENT_READY" {
                     started = true
+                    setup?(.connecting)
                     request("initialize", ["clientInfo": ["name": "workagent", "version": "1"],
                                            "capabilities": ["experimentalApi": true]]) { [weak self] _ in
                         self?.send(["method": "initialized", "params": [:]])
@@ -145,7 +152,15 @@ public final class WorkAgentCodex {
                     }
                 } else {
                     let text = String(decoding: line, as: UTF8.self)
-                    if let last = text.split(separator: "\r").last { output(String(last) + "\n") }
+                    if let setup {
+                        if text.hasPrefix("codex.tgz"), let end = text.firstIndex(of: "%"),
+                           let percent = Int(text[..<end].dropFirst("codex.tgz".count).trimmingCharacters(in: .whitespaces)),
+                           (0...100).contains(percent) {
+                            setup(.downloading(percent))
+                        } else if text.hasSuffix("codex.tgz: OK") {
+                            setup(.installing)
+                        }
+                    } else if !text.isEmpty { output(text + "\n") }
                 }
             } else if let message = try? JSONSerialization.jsonObject(with: line) as? AgentArguments {
                 handle(message)
@@ -159,18 +174,25 @@ public final class WorkAgentCodex {
             if result["account"] is AgentArguments || result["requiresOpenaiAuth"] as? Bool == false {
                 openThread()
             } else {
+                setup?(.requestingCode)
                 request("account/login/start", ["type": "chatgptDeviceCode"]) { [weak self] login in
                     guard let url = login["verificationUrl"] as? String, let code = login["userCode"] as? String else {
                         self?.ended("Device sign-in unavailable."); return
                     }
-                    if let target = URL(string: url), target.scheme == "https" { self?.signIn(target) }
-                    self?.output("\nSign in with ChatGPT in a browser\n\(url)\nDevice code  \(code)\n")
+                    guard let target = URL(string: url), target.scheme == "https", target.host != nil,
+                          target.user == nil, target.password == nil, !code.isEmpty else {
+                        self?.ended("Device sign-in unavailable."); return
+                    }
+                    self?.signIn(target)
+                    if let setup = self?.setup { setup(.deviceCode(code)) }
+                    else { self?.output("\nSign in with ChatGPT in a browser\n\(url)\nDevice code  \(code)\n") }
                 }
             }
         }
     }
 
     private func openThread() {
+        setup?(.openingThread)
         let specs = tools.profile.catalog.map { ["name": $0.name, "description": $0.description, "inputSchema": $0.schema] as AgentArguments }
         var params: AgentArguments = [
             "sandbox": "read-only", "approvalPolicy": "never",
@@ -190,7 +212,7 @@ public final class WorkAgentCodex {
                     }
                 }
             }
-            output("\nCodex is ready.\n")
+            if setup == nil { output("\nCodex is ready.\n") }
             ready(true)
         }
     }
