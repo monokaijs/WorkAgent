@@ -4,7 +4,7 @@ WorkAgent connects the original Codex App Server and Claude Code to WorkOS. Both
 
 ## Install on WorkOS
 
-Select **WorkAgent** during setup, or open **Start → WorkAgent → Install WorkAgent** later. Choose a local folder, select a provider, then start a session. Linux and the selected provider CLI install on first use. Open **Sign in** to continue in WorkOS Browser. Provider availability and subscription support depend on the CLI and account. This integration is in preview.
+Select **WorkAgent** during setup, or open **Start → WorkAgent → Install WorkAgent** later. Choose a local folder, select a provider, then start a session. Linux and the selected provider CLI install on first use. Open **Sign in** to continue in WorkOS Browser. In Claude Code, wait for **Tools connected** before sending the first task. Provider availability and subscription support depend on the CLI and account. This integration is in preview.
 
 A session can edit files, run commands and operate a signed-in desktop. The provider may receive screenshots, files, web content and command output. Standard mode asks before each WorkOS shell invocation. Full Access permits unattended commands for one session. Shell access reaches the shared Linux environment and WorkOS Home. Use trusted projects. Stop ends control and leaves local sign-in and history intact.
 

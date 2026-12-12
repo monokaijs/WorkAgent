@@ -14,6 +14,15 @@ public final class AgentMCPServer {
     public let token = UUID().uuidString + UUID().uuidString
     /// Expose the link to a native confirmation button. Never launch a system browser.
     public var onSignIn: ((URL) -> Void)?
+    /// Claude can display its prompt before it asks for the WorkOS catalog.
+    public var onToolsListed: (() -> Void)?
+    public private(set) var toolsListed = false
+
+    private func didListTools() {
+        guard !stopped, !toolsListed else { return }
+        toolsListed = true
+        onToolsListed?()
+    }
 
     public init() throws {
         let parameters = NWParameters.tcp
@@ -26,7 +35,10 @@ public final class AgentMCPServer {
             Tool(name: spec.name, description: spec.description,
                  inputSchema: try JSONDecoder().decode(Value.self, from: JSONSerialization.data(withJSONObject: spec.schema)))
         }
-        await server.withMethodHandler(ListTools.self) { _ in .init(tools: descriptions) }
+        await server.withMethodHandler(ListTools.self) { [weak self] _ in
+            await self?.didListTools()
+            return .init(tools: descriptions)
+        }
         await server.withMethodHandler(CallTool.self) { [weak tools] request in
             let data = try JSONEncoder().encode(request.arguments ?? [:])
             guard let tools else { throw MCPError.connectionClosed }
