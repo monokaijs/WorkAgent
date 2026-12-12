@@ -23,6 +23,11 @@ public final class WorkAgentCodex {
         case downloading(Int), installing, connecting, requestingCode, deviceCode(String), openingThread
     }
     public var setup: ((Setup) -> Void)?
+    /// Typed events for transcript renderers. The text stream remains available to CLI clients.
+    public enum Message: Equatable {
+        case user(String), delta(String), completed, failure(String)
+    }
+    public var message: (Message) -> Void = { _ in }
     public var output: (String) -> Void = { _ in }
     public var ready: (Bool) -> Void = { _ in }
     public var signIn: (URL?) -> Void = { _ in }
@@ -206,9 +211,15 @@ public final class WorkAgentCodex {
             onThread(id)
             if let turns = info["turns"] as? [AgentArguments] {
                 for item in turns.suffix(20).flatMap({ $0["items"] as? [AgentArguments] ?? [] }) {
-                    if item["type"] as? String == "agentMessage", let text = item["text"] as? String { output("\n\(text)\n") }
+                    if item["type"] as? String == "agentMessage", let text = item["text"] as? String {
+                        message(.delta(text))
+                        message(.completed)
+                        output("\n\(text)\n")
+                    }
                     if item["type"] as? String == "userMessage", let parts = item["content"] as? [AgentArguments] {
-                        output("\nYou   " + parts.compactMap { $0["text"] as? String }.joined() + "\n")
+                        let text = parts.compactMap { $0["text"] as? String }.joined()
+                        message(.user(text))
+                        output("\nYou   " + text + "\n")
                     }
                 }
             }
@@ -222,6 +233,7 @@ public final class WorkAgentCodex {
         inTurn = true
         ready(false)
         streamed = ""
+        message(.user(text))
         output("\nYou   \(text)\n\n")
         request("turn/start", ["threadId": thread, "environments": [], "input": [["type": "text", "text": text]]]) { _ in }
     }
@@ -263,17 +275,20 @@ public final class WorkAgentCodex {
             signIn(nil)
             if params["success"] as? Bool == true { openThread() } else { ended("Sign-in failed. Start again to retry.") }
         case "item/agentMessage/delta":
-            if let delta = params["delta"] as? String { streamed += delta; output(delta) }
+            if let delta = params["delta"] as? String { streamed += delta; self.message(.delta(delta)); output(delta) }
         case "item/completed":
             if let item = params["item"] as? AgentArguments, item["type"] as? String == "agentMessage" {
-                if streamed.isEmpty, let text = item["text"] as? String { output(text) }
+                if streamed.isEmpty, let text = item["text"] as? String { self.message(.delta(text)); output(text) }
+                self.message(.completed)
                 streamed = ""
                 output("\n")
             }
         case "turn/completed":
             inTurn = false
             if let turn = params["turn"] as? AgentArguments, let error = turn["error"] as? AgentArguments {
-                output("\n" + (error["message"] as? String ?? "Turn failed.") + "\n")
+                let reason = error["message"] as? String ?? "Turn failed."
+                self.message(.failure(reason))
+                output("\n" + reason + "\n")
             }
             ready(true)
         default: break

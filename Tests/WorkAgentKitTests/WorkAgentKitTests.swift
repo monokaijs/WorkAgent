@@ -97,6 +97,23 @@ final class WorkAgentKitTests: XCTestCase {
         XCTAssertEqual(text, "Ready")
     }
 
+    @MainActor func testChatEventsKeepRolesAndDoNotDuplicateStreamedMessages() throws {
+        let tab = Channel()
+        let codex = WorkAgentCodex(tools: try Host(profile: AgentProfile.load(root)), resumeID: "old") { _ in tab }
+        defer { codex.stop() }
+        var events: [WorkAgentCodex.Message] = []
+        codex.message = { events.append($0) }
+        func feed(_ text: String) { tab.onOutput?(Data((text + "\n").utf8)) }
+        feed("WORKAGENT_READY")
+        feed(#"{"id":1,"result":{}}"#)
+        feed(#"{"id":2,"result":{"account":{}}}"#)
+        feed(#"{"id":3,"result":{"thread":{"id":"old","turns":[{"items":[{"type":"userMessage","content":[{"text":"Hello"}]},{"type":"agentMessage","text":"Welcome"}]}]}}}"#)
+        codex.prompt("Continue")
+        feed(#"{"method":"item/agentMessage/delta","params":{"delta":"You   still there?"}}"#)
+        feed(#"{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"You   still there?"}}}"#)
+        XCTAssertEqual(events, [.user("Hello"), .delta("Welcome"), .completed, .user("Continue"), .delta("You   still there?"), .completed])
+    }
+
     @MainActor func testAuthenticatedBrowserHandoff() async throws {
         let host = try Host(profile: AgentProfile.load(root))
         let server = try AgentMCPServer()
